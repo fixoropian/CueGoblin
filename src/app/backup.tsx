@@ -30,6 +30,7 @@ import { applyRestore, planRestore } from '@/backup/restore';
 import {
   listSafetyCopies,
   pruneSafetyCopies,
+  readSafetyCopy,
   saveCopyToFolder,
   writeVerifiedSafetyCopy,
   type SafetyCopyEntry,
@@ -37,8 +38,9 @@ import {
 import { ProblemNotice } from '@/components/ProblemNotice';
 import { formatReminderTime } from '@/lib/format';
 import {
-  cancelItemReminderChecked,
+  cancelScheduledReminderChecked,
   listScheduledReminderIds,
+  reminderNotificationId,
   scheduleItemReminder,
 } from '@/notifications/reminders';
 import { loadItems } from '@/storage/items';
@@ -55,12 +57,38 @@ type Preview = {
   backup: Backup;
   fileName: string;
   plan: RestorePlan;
+  /** 'safety' means the file is a copy written before an earlier restore. */
+  source: 'backup' | 'safety';
 };
 
 type Busy = 'export' | 'pick' | 'read' | 'restore' | 'save-copy' | null;
 
 function plural(count: number, singular: string, pluralWord: string = `${singular}s`): string {
   return `${count} ${count === 1 ? singular : pluralWord}`;
+}
+
+/** The timestamp in `cuegoblin-safety-YYYY-MM-DD-HHMMSS.json`, for display. */
+function formatCopyDate(name: string): string {
+  const match = /(\d{4})-\d{2}-\d{2}-\d{6}/.exec(name);
+  if (!match) return name;
+
+  const [year, month, day, hours, minutes, seconds] = [
+    match[0].slice(0, 4),
+    match[0].slice(5, 7),
+    match[0].slice(8, 10),
+    match[0].slice(11, 13),
+    match[0].slice(13, 15),
+    match[0].slice(15, 17),
+  ];
+
+  return new Date(
+    Number(year),
+    Number(month) - 1,
+    Number(day),
+    Number(hours),
+    Number(minutes),
+    Number(seconds),
+  ).toLocaleString();
 }
 
 function nextReminderAt(backup: Backup): number | null {
@@ -134,7 +162,8 @@ export default function BackupScreen() {
         writeVerifiedSafetyCopy({ items: currentItems, scheduledReminderIds }),
       replaceItems: replaceAllItems,
       readStoredItems: loadItems,
-      cancelReminder: (itemId: string) => cancelItemReminderChecked(itemId),
+      cancelReminder: (notificationId: string) => cancelScheduledReminderChecked(notificationId),
+      reminderIdForItem: reminderNotificationId,
       scheduleReminder: async (restored: Item) => {
         if (typeof restored.reminderAt !== 'number') {
           return { ok: false as const, message: 'This item has no reminder time.' };
@@ -214,9 +243,39 @@ export default function BackupScreen() {
       }
 
       setPreview({
-        backup: parsed.value,
+        backup: parsed.value.backup,
         fileName: picked.name,
-        plan: planRestore(items, parsed.value),
+        plan: planRestore(items, parsed.value.backup),
+        source: parsed.value.source,
+      });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  /**
+   * Loads a safety copy into the same preview the picker uses, so undoing a
+   * restore goes through the identical confirmation and pipeline.
+   */
+  async function handleRestoreCopy(name: string) {
+    setBusy('read');
+    setNotice(null);
+    setOutcome(null);
+
+    try {
+      const parsed = await readSafetyCopy(name);
+
+      if (!parsed.ok) {
+        setPreview(null);
+        setNotice({ kind: 'error', title: 'That copy could not be read', message: parsed.message });
+        return;
+      }
+
+      setPreview({
+        backup: parsed.value.backup,
+        fileName: name,
+        plan: planRestore(items, parsed.value.backup),
+        source: 'safety',
       });
     } finally {
       setBusy(null);
@@ -231,7 +290,12 @@ export default function BackupScreen() {
     setOutcome(null);
 
     try {
-      const result = await applyRestore({ current: items, backup: preview.backup, deps });
+      const result = await applyRestore({
+        current: items,
+        backup: preview.backup,
+        deps,
+        source: preview.source,
+      });
       setOutcome(result);
       setPreview(null);
       refreshCopies();
@@ -243,13 +307,15 @@ export default function BackupScreen() {
   function confirmRestore() {
     if (!preview) return;
 
-    const { plan, fileName } = preview;
+    const { plan, fileName, source } = preview;
 
     Alert.alert(
       `Replace all ${plural(plan.currentCount, 'item')}?`,
       [
-        `This restores ${plural(plan.incomingCount, 'item')} from ${fileName} and replaces everything on this phone. It cannot be undone from the app.`,
-        `A safety copy of your current ${plural(plan.currentCount, 'item')} is saved and checked first. If that copy cannot be made, nothing is changed.`,
+        `This restores ${plural(plan.incomingCount, 'item')} from ${fileName} and replaces everything on this phone.`,
+        source === 'safety'
+          ? 'This is a safety copy written before an earlier restore, so restoring it puts your items back to that moment.'
+          : `A safety copy of your current ${plural(plan.currentCount, 'item')} is saved and checked first. If it cannot be made, nothing is changed. You can undo this afterwards by restoring that copy from SAFETY COPIES.`,
         `${plural(plan.futureReminders, 'reminder')} will be scheduled; ${plural(plan.pastReminders, 'past reminder')} will be kept as history.`,
       ].join('\n\n'),
       [
@@ -380,8 +446,15 @@ export default function BackupScreen() {
               <View style={styles.previewCard}>
                 <Text style={styles.previewTitle}>{preview.fileName}</Text>
                 <Text style={styles.previewLine}>
-                  Exported {new Date(preview.backup.exportedAt).toLocaleString()}
+                  {preview.source === 'safety' ? 'Written' : 'Exported'}{' '}
+                  {new Date(preview.backup.exportedAt).toLocaleString()}
                 </Text>
+                {preview.source === 'safety' ? (
+                  <Text style={styles.previewLine}>
+                    A safety copy, written before an earlier restore. Restoring it undoes that
+                    restore.
+                  </Text>
+                ) : null}
                 <Text style={styles.previewLine}>
                   {plural(preview.plan.incomingCount, 'item')} · {preview.plan.byKind.note} notes ·{' '}
                   {preview.plan.byKind.task} tasks · {preview.plan.byKind.shopping} shopping
@@ -438,16 +511,40 @@ export default function BackupScreen() {
             <Text style={styles.sectionHeading}>SAFETY COPIES</Text>
             <Text style={styles.hint}>
               Every restore writes a timestamped copy of your items first and verifies it. The last
-              five are kept. These live inside the app; save one to a folder to keep it elsewhere.
+              five are kept. Restore one to undo a restore; save one to a folder to keep it
+              elsewhere.
             </Text>
 
             {copies.length === 0 ? (
               <Text style={styles.hint}>No safety copies yet.</Text>
             ) : (
               <>
-                <Text style={styles.previewLine}>
-                  Newest: {copies[0].name} ({Math.max(1, Math.round(copies[0].size / 1024))} KB)
-                </Text>
+                {copies.map((copy) => (
+                  <View key={copy.name} style={styles.copyRow}>
+                    <View style={styles.copyInfo}>
+                      <Text style={styles.previewLine}>
+                        {formatCopyDate(copy.name)} · {Math.max(1, Math.round(copy.size / 1024))} KB
+                      </Text>
+                      <Text style={styles.copyName}>{copy.name}</Text>
+                    </View>
+                    <Pressable
+                      onPress={() => void handleRestoreCopy(copy.name)}
+                      disabled={working || preview !== null}
+                      accessibilityRole="button"
+                      accessibilityState={{ disabled: working || preview !== null }}
+                      style={({ pressed }) => [
+                        styles.secondaryButton,
+                        styles.copyButton,
+                        (working || preview !== null) && styles.buttonDisabled,
+                        pressed && styles.secondaryButtonPressed,
+                      ]}>
+                      <Text style={styles.secondaryButtonLabel}>
+                        {busy === 'read' ? 'Reading…' : 'Restore…'}
+                      </Text>
+                    </Pressable>
+                  </View>
+                ))}
+
                 <Pressable
                   onPress={() => void handleSaveCopy()}
                   disabled={working}
@@ -612,6 +709,24 @@ const styles = StyleSheet.create({
   primaryButtonLabel: {
     ...typography.button,
     color: colors.plum,
+  },
+  copyRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.md,
+    paddingTop: spacing.xs,
+  },
+  copyInfo: {
+    flexShrink: 1,
+    gap: 2,
+  },
+  copyName: {
+    ...typography.hint,
+    color: colors.plumFaint,
+  },
+  copyButton: {
+    marginTop: 0,
   },
   secondaryButton: {
     alignSelf: 'flex-start',

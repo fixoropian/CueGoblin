@@ -52,6 +52,18 @@ export type SafetyCopy = {
 /** Either the value is fully usable, or we can say exactly why it is not. */
 export type Parsed<T> = { ok: true; value: T } | { ok: false; message: string };
 
+/**
+ * A file the restore screen can use, with the kind of file it came from.
+ *
+ * A safety copy is normalised into the backup envelope, so undoing a restore is
+ * an ordinary restore through the same preview, confirmation and pipeline. The
+ * `source` only changes what the screen says, never how the file is restored.
+ */
+export type RestoreFile = {
+  backup: Backup;
+  source: 'backup' | 'safety';
+};
+
 function stamp(now: number): string {
   const date = new Date(now);
   const pad = (value: number) => String(value).padStart(2, '0');
@@ -163,13 +175,8 @@ export function parseItems(value: unknown): Parsed<Item[]> {
   return { ok: true, value: value as Item[] };
 }
 
-/**
- * Parses a backup file.
- *
- * Every rejection names the reason, because the user chose this file and is
- * owed an explanation rather than a generic failure.
- */
-export function parseBackup(raw: string): Parsed<Backup> {
+/** Size, emptiness, JSON and object checks shared by every file we read. */
+function readObject(raw: string): Parsed<Record<string, unknown>> {
   if (raw.length > MAX_BACKUP_BYTES) {
     return { ok: false, message: 'This file is too large to be a CueGoblin backup.' };
   }
@@ -189,15 +196,11 @@ export function parseBackup(raw: string): Parsed<Backup> {
     return { ok: false, message: 'This file is not a CueGoblin backup.' };
   }
 
-  const candidate = parsed as Record<string, unknown>;
+  return { ok: true, value: parsed as Record<string, unknown> };
+}
 
-  if (candidate.format !== BACKUP_FORMAT) {
-    return {
-      ok: false,
-      message: 'This file is not a CueGoblin backup (the format marker is missing or different).',
-    };
-  }
-
+/** Shared by backups and safety copies: both carry the same envelope version. */
+function readVersion(candidate: Record<string, unknown>): Parsed<number> {
   const version = candidate.version;
   if (typeof version !== 'number' || !Number.isInteger(version) || version < 1) {
     return { ok: false, message: 'This backup has an invalid version number.' };
@@ -209,6 +212,30 @@ export function parseBackup(raw: string): Parsed<Backup> {
       message: `This backup was made by a newer version of CueGoblin (file version ${version}, this app reads version ${BACKUP_VERSION}).`,
     };
   }
+
+  return { ok: true, value: version };
+}
+
+/**
+ * Parses a backup file.
+ *
+ * Every rejection names the reason, because the user chose this file and is
+ * owed an explanation rather than a generic failure.
+ */
+export function parseBackup(raw: string): Parsed<Backup> {
+  const object = readObject(raw);
+  if (!object.ok) return object;
+  const candidate = object.value;
+
+  if (candidate.format !== BACKUP_FORMAT) {
+    return {
+      ok: false,
+      message: 'This file is not a CueGoblin backup (the format marker is missing or different).',
+    };
+  }
+
+  const version = readVersion(candidate);
+  if (!version.ok) return version;
 
   const exportedAt = candidate.exportedAt;
   if (typeof exportedAt !== 'number' || !Number.isFinite(exportedAt) || exportedAt <= 0) {
@@ -229,9 +256,83 @@ export function parseBackup(raw: string): Parsed<Backup> {
     ok: true,
     value: {
       format: BACKUP_FORMAT,
-      version,
+      version: version.value,
       exportedAt,
       items: items.value,
+    },
+  };
+}
+
+/**
+ * Parses anything the restore screen may restore: an exported backup, or one of
+ * the safety copies written before earlier restores.
+ *
+ * Both are read by the same rules, so a safety copy can never be a weaker input
+ * than a backup. The only differences are the marker and the timestamp field:
+ * a safety copy records `createdAt`, which becomes the backup's `exportedAt`.
+ *
+ * Unlike a backup, an empty safety copy is accepted: it is exactly what a phone
+ * with no items held before a restore, and restoring it is how that empty list
+ * is put back.
+ */
+export function parseRestoreFile(raw: string): Parsed<RestoreFile> {
+  const object = readObject(raw);
+  if (!object.ok) return object;
+  const candidate = object.value;
+
+  if (candidate.format === BACKUP_FORMAT) {
+    const backup = parseBackup(raw);
+    if (!backup.ok) return backup;
+    return { ok: true, value: { backup: backup.value, source: 'backup' } };
+  }
+
+  if (candidate.format !== SAFETY_FORMAT) {
+    return {
+      ok: false,
+      message:
+        'This file is not a CueGoblin backup or safety copy (the format marker is missing or different).',
+    };
+  }
+
+  const version = readVersion(candidate);
+  if (!version.ok) return version;
+
+  const createdAt = candidate.createdAt;
+  if (typeof createdAt !== 'number' || !Number.isFinite(createdAt) || createdAt <= 0) {
+    return { ok: false, message: 'This safety copy has no valid creation date.' };
+  }
+  if (candidate.reason !== 'before-restore') {
+    return { ok: false, message: 'This safety copy has an unsupported reason.' };
+  }
+
+  const scheduledReminderIds = candidate.scheduledReminderIds;
+  if (
+    !Array.isArray(scheduledReminderIds) ||
+    scheduledReminderIds.some((id) => typeof id !== 'string' || id.length === 0)
+  ) {
+    return { ok: false, message: 'This safety copy has invalid scheduled reminder identifiers.' };
+  }
+
+  const items = parseItems(candidate.items);
+  if (!items.ok) return { ok: false, message: items.message };
+
+  if (!Number.isInteger(candidate.itemCount) || candidate.itemCount !== items.value.length) {
+    return {
+      ok: false,
+      message: 'This safety copy has an item count that does not match its contents.',
+    };
+  }
+
+  return {
+    ok: true,
+    value: {
+      backup: {
+        format: BACKUP_FORMAT,
+        version: version.value,
+        exportedAt: createdAt,
+        items: items.value,
+      },
+      source: 'safety',
     },
   };
 }

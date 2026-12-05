@@ -477,15 +477,23 @@ export async function listScheduledReminderIds(
  * Restoring items needs to know whether an old reminder is really gone: if it is
  * not, the app must say so instead of claiming the restore was clean.
  */
-export async function cancelItemReminderChecked(
-  itemId: string,
+export async function cancelScheduledReminderChecked(
+  notificationId: string,
   api: NotificationsApi = Notifications,
 ): Promise<{ ok: true } | { ok: false; message: string }> {
   try {
-    await api.cancelScheduledNotificationAsync(reminderNotificationId(itemId));
+    await api.cancelScheduledNotificationAsync(notificationId);
     return { ok: true };
   } catch (error) {
     const info = logStageError('schedule', error);
     return { ok: false, message: info.message };
   }
+}
+
+/** Cancels the notification mapped to one item ID, reporting any failure. */
+export async function cancelItemReminderChecked(
+  itemId: string,
+  api: NotificationsApi = Notifications,
+): Promise<{ ok: true } | { ok: false; message: string }> {
+  return cancelScheduledReminderChecked(reminderNotificationId(itemId), api);
 }

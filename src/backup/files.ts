@@ -19,9 +19,9 @@ import {
   buildBackup,
   backupFileName,
   MAX_BACKUP_BYTES,
-  parseBackup,
-  type Backup,
+  parseRestoreFile,
   type Parsed,
+  type RestoreFile,
 } from './format';
 
 const BACKUP_MIME_TYPE = 'application/json';
@@ -162,10 +162,13 @@ export async function pickBackupFile(): Promise<PickedBackup> {
 
 /**
  * Reads and validates a chosen file. Size is checked from the file metadata
- * before the contents are pulled into memory, then again in `parseBackup` for
- * text that arrives by another route.
+ * before the contents are pulled into memory, then again in `parseRestoreFile`
+ * for text that arrives by another route.
+ *
+ * Safety copies count as restorable files too, so a copy the user saved to a
+ * folder can be picked back in to undo a restore.
  */
-export async function readBackupFile(file: File): Promise<Parsed<Backup>> {
+export async function readBackupFile(file: File): Promise<Parsed<RestoreFile>> {
   const size = file.size;
   if (typeof size === 'number' && size > MAX_BACKUP_BYTES) {
     return { ok: false, message: 'This file is too large to be a CueGoblin backup.' };
@@ -178,7 +181,7 @@ export async function readBackupFile(file: File): Promise<Parsed<Backup>> {
     return { ok: false, message: `This file could not be read: ${describeError(error)}` };
   }
 
-  return parseBackup(text);
+  return parseRestoreFile(text);
 }
 
 /**

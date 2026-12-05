@@ -1,8 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { applyRestore, planRestore, type RestoreDeps } from '@/backup/restore';
-import { buildBackup } from '@/backup/format';
+import { buildBackup, buildSafetyCopy, parseRestoreFile } from '@/backup/format';
+import { cancelScheduledReminderChecked, type NotificationsApi } from '@/notifications/reminders';
 import type { Item } from '@/types';
+
+vi.mock('expo-notifications', () => ({}));
+vi.mock('react-native', () => ({ Platform: { OS: 'ios' } }));
 
 const NOW = 1_800_000_000_000;
 
@@ -35,6 +39,7 @@ function makeDeps(overrides: Partial<RestoreDeps> = {}): RestoreDeps {
     replaceItems: vi.fn(async () => ({ ok: true as const })),
     readStoredItems: vi.fn(async () => ({ ok: true as const, items: current })),
     cancelReminder: vi.fn(async () => ({ ok: true as const })),
+    reminderIdForItem: (itemId: string) => `cuegoblin-reminder-${itemId}`,
     scheduleReminder: vi.fn(async () => ({ ok: true as const })),
     pruneSafetyCopies: vi.fn(async () => undefined),
     ...overrides,
@@ -42,6 +47,48 @@ function makeDeps(overrides: Partial<RestoreDeps> = {}): RestoreDeps {
 }
 
 describe('applyRestore: safety copy gate', () => {
+  it('refuses an empty restore before it can replace a non-empty saved list', async () => {
+    const deps = makeDeps();
+
+    const outcome = await applyRestore({ current, backup: buildBackup([], NOW), deps, now: NOW });
+
+    expect(outcome.status).toBe('not-restored');
+    if (outcome.status === 'not-restored') expect(outcome.stage).toBe('copy');
+    expect(deps.writeSafetyCopy).not.toHaveBeenCalled();
+    expect(deps.replaceItems).not.toHaveBeenCalled();
+    expect(deps.cancelReminder).not.toHaveBeenCalled();
+  });
+
+  it('allows restoring an empty safety snapshot but not an empty ordinary backup', async () => {
+    const deps = makeDeps();
+    const emptySnapshot = parseRestoreFile(
+      JSON.stringify(buildSafetyCopy({ items: [], scheduledReminderIds: [], now: NOW })),
+    );
+    expect(emptySnapshot.ok).toBe(true);
+    if (!emptySnapshot.ok) return;
+
+    const outcome = await applyRestore({
+      current,
+      backup: emptySnapshot.value.backup,
+      deps,
+      now: NOW,
+      source: emptySnapshot.value.source,
+    });
+
+    expect(outcome.status).toBe('restored');
+    expect(deps.replaceItems).toHaveBeenCalledWith([]);
+
+    const ordinaryBackupDeps = makeDeps();
+    const ordinaryOutcome = await applyRestore({
+      current,
+      backup: buildBackup([], NOW),
+      deps: ordinaryBackupDeps,
+      now: NOW,
+    });
+    expect(ordinaryOutcome.status).toBe('not-restored');
+    expect(ordinaryBackupDeps.replaceItems).not.toHaveBeenCalled();
+  });
+
   it('aborts before changing anything when the safety copy cannot be written', async () => {
     const deps = makeDeps({
       writeSafetyCopy: vi.fn(async () => ({
@@ -89,6 +136,30 @@ describe('applyRestore: safety copy gate', () => {
 
     expect(outcome.status).toBe('not-restored');
     expect(deps.replaceItems).not.toHaveBeenCalled();
+  });
+
+  it('cancels a real orphan queue ID through the exact-ID adapter', async () => {
+    const orphanNotificationId = 'legacy-orphan-reminder-42';
+    const queuedNotificationIds = new Set([orphanNotificationId]);
+    const cancelScheduledNotificationAsync = vi.fn(async (notificationId: string) => {
+      queuedNotificationIds.delete(notificationId);
+    });
+    const deps = makeDeps({
+      listScheduledReminderIds: vi.fn(async () => [...queuedNotificationIds]),
+      cancelReminder: (notificationId) =>
+        cancelScheduledReminderChecked(notificationId, {
+          cancelScheduledNotificationAsync,
+        } as unknown as NotificationsApi),
+    });
+
+    const outcome = await applyRestore({ current, backup, deps, now: NOW });
+
+    expect(outcome.status).toBe('restored');
+    expect(cancelScheduledNotificationAsync).toHaveBeenCalledWith(orphanNotificationId);
+    expect(cancelScheduledNotificationAsync).not.toHaveBeenCalledWith(
+      `cuegoblin-reminder-${orphanNotificationId}`,
+    );
+    expect(queuedNotificationIds.size).toBe(0);
   });
 
   it('hands the current items and queued reminders to the safety copy', async () => {
@@ -178,7 +249,12 @@ describe('applyRestore: success and reminders', () => {
     // Both the old and restored IDs are cleared, so an item that lost its
     // reminder cannot inherit a stale alert.
     const cancelled = vi.mocked(deps.cancelReminder).mock.calls.map(([id]) => id).sort();
-    expect(cancelled).toEqual(['new-1', 'new-2', 'old-1', 'old-2']);
+    expect(cancelled).toEqual([
+      'cuegoblin-reminder-new-1',
+      'cuegoblin-reminder-new-2',
+      'cuegoblin-reminder-old-1',
+      'cuegoblin-reminder-old-2',
+    ]);
 
     const scheduled = vi.mocked(deps.scheduleReminder).mock.calls.map(([scheduledItem]) => scheduledItem.id);
     expect(scheduled).toEqual(['new-1']);
@@ -207,8 +283,10 @@ describe('applyRestore: success and reminders', () => {
 
   it('never reports success when an old reminder could not be cancelled', async () => {
     const deps = makeDeps({
-      cancelReminder: vi.fn(async (id: string) =>
-        id === 'old-1' ? { ok: false as const, message: 'cancel refused' } : { ok: true as const },
+      cancelReminder: vi.fn(async (notificationId: string) =>
+        notificationId === 'cuegoblin-reminder-old-1'
+          ? { ok: false as const, message: 'cancel refused' }
+          : { ok: true as const },
       ),
     });
 
@@ -217,7 +295,11 @@ describe('applyRestore: success and reminders', () => {
     expect(outcome.status).toBe('restored-with-problems');
     if (outcome.status === 'restored-with-problems') {
       expect(outcome.cancelFailures).toEqual([
-        { itemId: 'old-1', text: 'Same id, new text', message: 'cancel refused' },
+        {
+          notificationId: 'cuegoblin-reminder-old-1',
+          text: 'Same id, new text',
+          message: 'cancel refused',
+        },
       ]);
     }
   });
@@ -247,6 +329,33 @@ describe('applyRestore: success and reminders', () => {
     const outcome = await applyRestore({ current, backup, deps, now: NOW });
 
     expect(outcome.status).toBe('restored');
+  });
+});
+
+describe('applyRestore: undoing a restore', () => {
+  it('puts back the items from the safety copy the earlier restore wrote', async () => {
+    const before = [item({ id: 'old-1' }), item({ id: 'old-2', text: 'Second old item' })];
+    const copyText = JSON.stringify(
+      buildSafetyCopy({ items: before, scheduledReminderIds: [], now: NOW - 1000 }),
+    );
+
+    // The regression: a copy written by this app must be readable by the
+    // restore screen, not only by hand.
+    const parsed = parseRestoreFile(copyText);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.value.source).toBe('safety');
+
+    const deps = makeDeps();
+    const outcome = await applyRestore({
+      current: incoming,
+      backup: parsed.value.backup,
+      deps,
+      now: NOW,
+    });
+
+    expect(outcome.status).toBe('restored');
+    expect(deps.replaceItems).toHaveBeenCalledWith(before);
   });
 });
 

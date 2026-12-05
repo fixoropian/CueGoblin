@@ -23,8 +23,12 @@ import { saveFileToFolder } from './files';
 import {
   buildSafetyCopy,
   canonicalItems,
+  MAX_BACKUP_BYTES,
+  parseRestoreFile,
   safetyFileName,
   SAFETY_FORMAT,
+  type Parsed,
+  type RestoreFile,
   type SafetyCopy,
 } from './format';
 
@@ -68,7 +72,16 @@ export async function writeVerifiedSafetyCopy(options: {
 }): Promise<SafetyWriteResult> {
   const { items, scheduledReminderIds, now = Date.now() } = options;
 
-  let file: File;
+  let file: File | null = null;
+  let createdByThisWrite = false;
+  const cleanupPartialFile = () => {
+    if (!createdByThisWrite || !file) return;
+    try {
+      file.delete();
+    } catch {
+      // Cleanup is best effort; preserve the original failure.
+    }
+  };
   try {
     const directory = await ensureSafetyDirectory();
 
@@ -89,32 +102,35 @@ export async function writeVerifiedSafetyCopy(options: {
 
     const copy: SafetyCopy = buildSafetyCopy({ items, scheduledReminderIds, now });
     file.create({ intermediates: true });
+    createdByThisWrite = true;
     await file.write(`${JSON.stringify(copy, null, 2)}\n`);
   } catch (error) {
+    cleanupPartialFile();
     return {
       ok: false,
       message: `Could not write the safety copy: ${describeError(error)}`,
     };
   }
 
+  if (!file) {
+    return { ok: false, message: 'Could not create the safety copy file.' };
+  }
+  const createdFile = file;
+
   const fail = (reason: string): SafetyWriteResult => {
-    try {
-      file.delete();
-    } catch {
-      // If it cannot be deleted it is still not going to be offered as valid.
-    }
+    cleanupPartialFile();
     return { ok: false, message: `The safety copy could not be verified: ${reason}` };
   };
 
   try {
-    if (!file.exists) return fail('the file is not there after writing it.');
+    if (!createdFile.exists) return fail('the file is not there after writing it.');
 
-    const size = file.size;
+    const size = createdFile.size;
     if (typeof size !== 'number' || size <= 0) {
       return fail('the file is empty.');
     }
 
-    const raw = await file.text();
+    const raw = await createdFile.text();
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
@@ -128,7 +144,12 @@ export async function writeVerifiedSafetyCopy(options: {
 
     const candidate = parsed as Partial<SafetyCopy>;
 
-    if (candidate.format !== SAFETY_FORMAT) {
+    if (
+      candidate.format !== SAFETY_FORMAT ||
+      candidate.version !== 1 ||
+      candidate.reason !== 'before-restore' ||
+      !Number.isFinite(candidate.createdAt)
+    ) {
       return fail('the file was written with the wrong format marker.');
     }
 
@@ -145,11 +166,24 @@ export async function writeVerifiedSafetyCopy(options: {
     if (canonicalItems(candidate.items as Item[]) !== canonicalItems(items)) {
       return fail('the items read back do not match the items on this phone.');
     }
+
+    if (
+      !Array.isArray(candidate.scheduledReminderIds) ||
+      candidate.scheduledReminderIds.some((id) => typeof id !== 'string' || id.length === 0) ||
+      scheduledReminderIds.some((id) => typeof id !== 'string' || id.length === 0)
+    ) {
+      return fail('the scheduled reminder identifiers are missing or invalid.');
+    }
+    const expectedReminderIds = [...scheduledReminderIds].sort();
+    const actualReminderIds = [...candidate.scheduledReminderIds].sort();
+    if (JSON.stringify(actualReminderIds) !== JSON.stringify(expectedReminderIds)) {
+      return fail('the scheduled reminder identifiers read back do not match the phone.');
+    }
   } catch (error) {
     return fail(describeError(error));
   }
 
-  return { ok: true, name: file.name, uri: file.uri };
+  return { ok: true, name: createdFile.name, uri: createdFile.uri };
 }
 
 export type SafetyCopyEntry = {
@@ -205,6 +239,38 @@ export async function pruneSafetyCopies(
   }
 
   return { deleted, failed };
+}
+
+/**
+ * Reads one safety copy back as a restorable file.
+ *
+ * This is what makes a restore undoable: the copy written before a restore is
+ * parsed by the same rules as a backup, so the screen can preview it and the
+ * ordinary restore pipeline can put it back.
+ */
+export async function readSafetyCopy(name: string): Promise<Parsed<RestoreFile>> {
+  const copies = await listSafetyCopies();
+  const match = copies.find((copy) => copy.name === name);
+
+  if (!match) {
+    return { ok: false, message: 'That safety copy is no longer on this phone.' };
+  }
+
+  if (match.size > MAX_BACKUP_BYTES) {
+    return { ok: false, message: 'That safety copy is too large to be one of ours.' };
+  }
+
+  let raw: string;
+  try {
+    raw = await match.file.text();
+  } catch (error) {
+    return {
+      ok: false,
+      message: `That safety copy could not be read: ${describeError(error)}`,
+    };
+  }
+
+  return parseRestoreFile(raw);
 }
 
 export async function saveCopyToFolder(

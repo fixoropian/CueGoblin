@@ -86,7 +86,7 @@ export type ReminderFailure = {
 };
 
 export type CancelFailure = {
-  itemId: string;
+  notificationId: string;
   text: string;
   message: string;
 };
@@ -135,7 +135,10 @@ export type RestoreDeps = {
   replaceItems: (items: Item[]) => Promise<{ ok: true } | { ok: false; message: string }>;
   /** Re-reads storage, used to describe what a failed write left behind. */
   readStoredItems: () => Promise<{ ok: true; items: Item[] } | { ok: false; message: string }>;
-  cancelReminder: (itemId: string) => Promise<{ ok: true } | { ok: false; message: string }>;
+  /** Cancels an exact OS notification identifier (not an item ID). */
+  cancelReminder: (notificationId: string) => Promise<{ ok: true } | { ok: false; message: string }>;
+  /** Maps an item ID to the notification identifier used by this app. */
+  reminderIdForItem: (itemId: string) => string;
   scheduleReminder: (item: Item) => Promise<{ ok: true } | { ok: false; message: string }>;
   /** Optional tidy-up, run only once the data write has succeeded. */
   pruneSafetyCopies?: () => Promise<void>;
@@ -151,7 +154,7 @@ async function writeSafetyCopyOrAbort(
   current: Item[],
   deps: RestoreDeps,
 ): Promise<
-  | { ok: true; name: string }
+  | { ok: true; name: string; scheduledIds: string[] }
   | { ok: false; outcome: Extract<RestoreOutcome, { status: 'not-restored' }> }
 > {
   let scheduledIds: string[];
@@ -188,7 +191,7 @@ async function writeSafetyCopyOrAbort(
     };
   }
 
-  return { ok: true, name: copy.name };
+  return { ok: true, name: copy.name, scheduledIds };
 }
 
 export async function applyRestore(options: {
@@ -196,9 +199,22 @@ export async function applyRestore(options: {
   backup: Backup;
   deps: RestoreDeps;
   now?: number;
+  /** The parser-validated origin of the restore file. Ordinary empty backups remain blocked. */
+  source?: 'backup' | 'safety';
 }): Promise<RestoreOutcome> {
   const { current, backup, deps } = options;
   const now = options.now ?? Date.now();
+
+  // Never let a missing/empty import silently act as a replace-all deletion.
+  // Empty restore data is rejected again here as a last line of defence, even
+  // if a caller bypasses file parsing.
+  if (backup.items.length === 0 && current.length > 0 && options.source !== 'safety') {
+    return {
+      status: 'not-restored',
+      stage: 'copy',
+      message: 'This restore contains no items, so it cannot replace the items currently on this phone.',
+    };
+  }
 
   // 1. Safety copy gate.
   const copy = await writeSafetyCopyOrAbort(current, deps);
@@ -237,23 +253,30 @@ export async function applyRestore(options: {
 
   // The restored items are now the truth on this device. From here on a failure
   // is reported, not rolled back.
-  const scheduledIdsBeforeRestore = new Set(current.map((item) => item.id));
-  const restoredIds = new Set(backup.items.map((item) => item.id));
+  const currentItemIds = new Set(current.map((item) => item.id));
+  const restoredItemIds = new Set(backup.items.map((item) => item.id));
 
-  const textById = new Map<string, string>();
-  for (const item of current) textById.set(item.id, item.text);
-  for (const item of backup.items) textById.set(item.id, item.text);
+  const textByNotificationId = new Map<string, string>();
+  for (const item of current) {
+    textByNotificationId.set(deps.reminderIdForItem(item.id), item.text);
+  }
+  for (const item of backup.items) {
+    textByNotificationId.set(deps.reminderIdForItem(item.id), item.text);
+  }
 
   // 3a. Clear every reminder that could belong to an item on either side. A
   //     restored item that has no reminder must not inherit the old alert, and a
   //     restored item with a reminder is rescheduled below.
   const cancelFailures: CancelFailure[] = [];
   let cancelledCount = 0;
-  const idsToCancel = new Set<string>([...scheduledIdsBeforeRestore, ...restoredIds]);
-  for (const itemId of idsToCancel) {
+  const idsToCancel = new Set<string>(copy.scheduledIds);
+  for (const itemId of [...currentItemIds, ...restoredItemIds]) {
+    idsToCancel.add(deps.reminderIdForItem(itemId));
+  }
+  for (const notificationId of idsToCancel) {
     let result: { ok: true } | { ok: false; message: string };
     try {
-      result = await deps.cancelReminder(itemId);
+      result = await deps.cancelReminder(notificationId);
     } catch (error) {
       result = { ok: false, message: describeError(error) };
     }
@@ -262,8 +285,8 @@ export async function applyRestore(options: {
       cancelledCount += 1;
     } else {
       cancelFailures.push({
-        itemId,
-        text: textById.get(itemId) ?? itemId,
+        notificationId,
+        text: textByNotificationId.get(notificationId) ?? notificationId,
         message: result.message,
       });
     }
